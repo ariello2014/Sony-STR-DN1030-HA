@@ -2,7 +2,7 @@
 
 Integracja UPnP/DLNA + IRCC (port 8080) dla amplitunera Sony STR-DN1030.
 
-Wygenerowane przy użyciu Google Gemini
+Wygenerowane przy użyciu IA (Gemini, Cloud, Chat GPT)
 ## Instalacja przez HACS
 1. HACS -> trzy kropki -> **Custom repositories**.
 2. Dodaj URL repozytorium, kategoria: **Integration**.
