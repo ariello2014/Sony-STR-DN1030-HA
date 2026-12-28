@@ -1,0 +1,38 @@
+send_command:
+  name: Send IRCC command
+  description: Send a verified IRCC key code to the Sony STR-DN1030 receiver.
+  fields:
+    command:
+      name: Command
+      description: Named IRCC command from IRCC_COMMANDS.
+      required: true
+      example: power_toggle
+      selector:
+        select:
+          options:
+            - power_toggle
+            - mute
+            - volume_up
+            - volume_down
+            - home
+            - num0
+            - num1
+            - num2
+            - num3
+            - num4
+            - num5
+            - num6
+            - num7
+            - num8
+            - num9
+
+register_receiver:
+  name: Register receiver
+  description: Register Home Assistant while Media Remote Device Registration is enabled on the receiver.
+  fields:
+    entry_id:
+      name: Config entry ID
+      description: Sony config entry ID. Omit when only one receiver is configured.
+      required: false
+      selector:
+        text:
