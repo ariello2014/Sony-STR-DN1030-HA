@@ -1,0 +1,225 @@
+"""Sony CERS discovery, registration and input status."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import logging
+from urllib.parse import urlsplit
+import xml.etree.ElementTree as ET
+
+import aiohttp
+
+_LOGGER = logging.getLogger(__name__)
+
+
+def local_name(tag: str) -> str:
+    """Return an XML tag without its namespace."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def device_id(entry_id: str) -> str:
+    """Create a stable, locally administered MAC-shaped controller ID."""
+    octets = bytearray(hashlib.sha256(entry_id.encode()).digest()[:6])
+    octets[0] = (octets[0] | 2) & 0xFE
+    return "MediaRemote:" + "-".join(f"{n:02X}" for n in octets)
+
+
+def parse_status(xml: str) -> str | None:
+    """Read the main viewing source, ignoring zone 2 and metadata."""
+    root = ET.fromstring(xml)
+    for status in root.iter():
+        if local_name(status.tag) == "status" and status.get("name") == "viewing":
+            for item in status.iter():
+                if local_name(item.tag) == "statusItem" and item.get("field") == "source":
+                    return item.get("value") or None
+    return None
+
+
+class CersClient:
+    """Client for the receiver's advertised CERS actions."""
+
+    def __init__(self, session: aiohttp.ClientSession, host: str, port: int,
+                 entry_id: str, timeout: float) -> None:
+        self.session = session
+        self.host = host
+        self.port = port
+        self.timeout = aiohttp.ClientTimeout(total=timeout)
+        self.headers = {
+            "X-CERS-DEVICE-ID": device_id(entry_id),
+            "X-CERS-DEVICE-INFO": "HomeAssistant/SonySTR",
+            "User-Agent": "HomeAssistant/SonySTR",
+            "Connection": "close",
+        }
+        self.actions: dict[str, str] = {}
+        self.sources: list[str] = []
+        self.commands: dict[str, str] = {}
+        self._lock = asyncio.Lock()
+        self._last_attempt = 0.0
+
+    def _local_url(self, url: str) -> bool:
+        """Only follow plain HTTP URLs advertised for this receiver."""
+        try:
+            parsed = urlsplit(url)
+            return (parsed.scheme == "http" and parsed.hostname == self.host.lower()
+                    and parsed.username is None and parsed.password is None
+                    and parsed.port is not None)
+        except ValueError:
+            return False
+
+    async def _get(self, url: str, params: dict[str, str] | None = None) -> str | None:
+        if not self._local_url(url):
+            return None
+        try:
+            async with self.session.get(
+                url, params=params, headers=self.headers, timeout=self.timeout,
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    _LOGGER.debug("CERS request returned HTTP %s", response.status)
+                    return None
+                return await response.text(errors="replace")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            _LOGGER.debug("CERS request failed: %s", err)
+            return None
+
+    async def initialize(self) -> None:
+        """Discover advertised URLs and read available commands and sources."""
+        async with self._lock:
+            now = asyncio.get_running_loop().time()
+            if self.actions:
+                if not self.sources and now - self._last_attempt >= 30:
+                    self._last_attempt = now
+                    await self._load_capabilities()
+                return
+            if self._last_attempt and now - self._last_attempt < 30:
+                return
+            self._last_attempt = now
+            description = await self._get(f"http://{self.host}:{self.port}/description.xml")
+            action_url = None
+            if description:
+                try:
+                    for el in ET.fromstring(description).iter():
+                        if local_name(el.tag) == "X_CERS_ActionList_URL":
+                            action_url = (el.text or "").strip()
+                            break
+                except ET.ParseError:
+                    pass
+            if not action_url or not self._local_url(action_url):
+                # STR-DN1030 commonly advertises CERS on port 50001.
+                action_url = f"http://{self.host}:50001/cers/ActionList.xml"
+            xml = await self._get(action_url)
+            if not xml:
+                return
+            try:
+                root = ET.fromstring(xml)
+                actions = {
+                    el.get("name", ""): el.get("url", "")
+                    for el in root.iter() if local_name(el.tag) == "action"
+                    and self._local_url(el.get("url", ""))
+                }
+            except ET.ParseError:
+                return
+            if "register" not in actions or "getStatus" not in actions:
+                return
+            self.actions = actions
+            await self._load_capabilities()
+
+    async def _load_capabilities(self) -> None:
+        """Load capabilities from the receiver, including after registration."""
+        sources_xml = await self._get(self.actions.get("getSystemInformation", ""))
+        if sources_xml:
+            try:
+                root = ET.fromstring(sources_xml)
+                for el in root.iter():
+                    if local_name(el.tag) == "supportSource":
+                        self.sources = list(dict.fromkeys(
+                            (s.text or "").strip() for s in el
+                            if local_name(s.tag) == "source" and (s.text or "").strip()
+                        ))
+            except ET.ParseError:
+                pass
+        await self._load_commands()
+
+    async def _load_commands(self) -> None:
+        xml = await self._get(self.actions.get("getRemoteCommandList", ""))
+        if not xml:
+            return
+        try:
+            root = ET.fromstring(xml)
+            commands = {
+                el.get("name", ""): el.get("value", "")
+                for el in root.iter() if local_name(el.tag) == "command"
+                and el.get("type") == "ircc" and el.get("name") and el.get("value")
+            }
+            if commands:
+                self.commands = commands
+        except ET.ParseError:
+            pass
+
+    async def register(self) -> bool:
+        """Request registration while the receiver is in registration mode."""
+        # Permit an immediate retry after an earlier discovery failure.
+        self._last_attempt = 0
+        await self.initialize()
+        url = self.actions.get("register")
+        if not url:
+            return False
+        result = await self._get(url, {
+            "name": "Home Assistant",
+            "registrationType": "initial",
+            "deviceId": self.headers["X-CERS-DEVICE-ID"],
+        })
+        if result is None:
+            return False
+        await self._load_capabilities()
+        return bool(self.commands)
+
+    async def source(self) -> str | None:
+        await self.initialize()
+        xml = await self._get(self.actions.get("getStatus", ""))
+        if xml:
+            try:
+                return parse_status(xml)
+            except ET.ParseError:
+                _LOGGER.debug("Invalid CERS status XML")
+        return None
+
+    def function_code(self, direction: str) -> str | None:
+        """Use only the receiver's STR main-zone function command."""
+        return self.commands.get(f"STR:Function{direction}")
+
+    async def ensure_commands(self) -> None:
+        await self.initialize()
+        if not self.commands and self.actions:
+            await self._load_commands()
+
+    async def select_source(self, target: str, send_code) -> bool:
+        """Step through inputs using receiver-reported commands and status."""
+        await self.ensure_commands()
+        if target not in self.sources:
+            return False
+        code = self.function_code("Plus") or self.function_code("Minus")
+        if not code:
+            return False
+        current = await self.source()
+        if current is None:
+            return False
+        visited = {current}
+        for _ in range(24):
+            if current == target:
+                return True
+            if not await send_code(code):
+                return False
+            next_source = None
+            for _ in range(3):
+                await asyncio.sleep(0.7)
+                next_source = await self.source()
+                if next_source and next_source != current:
+                    break
+            if not next_source or next_source == current or next_source in visited:
+                return False
+            current = next_source
+            if current == target:
+                return True
+            visited.add(current)
+        return False
