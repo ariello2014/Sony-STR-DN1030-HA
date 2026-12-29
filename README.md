@@ -1,5 +1,8 @@
 # Sony STR-DN1030 dla Home Assistant
 
+
+Integracja w pełni stworzona przy pomocy IA (GPT, Claude, Gemini).
+
 Lokalna integracja Home Assistant do sterowania amplitunerem Sony STR-DN1030. Udostępnia osobne encje głośności, źródła, zasilania i wyciszenia oraz przyciski funkcji dźwięku i odtwarzania. Komunikacja odbywa się w sieci domowej przez UPnP/SOAP, IRCC-IP i Sony CERS.
 
 **Wersja opisana w tej dokumentacji — 1.6.1.** Integracja jest nieoficjalna. Rozwijana na egzemplarzu STR-DN1030 w wersji europejskiej. Dostępność funkcji zależy od regionu, konfiguracji i oprogramowania amplitunera.
